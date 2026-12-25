@@ -21,6 +21,11 @@
 // hidden. Tapping the music page plays or stops include/music_user.h when it
 // exists (made from your own file by tools/make_music.py, never committed),
 // otherwise the original tune in include/music_tune.h. Reminders stop music.
+// Voice: hold the face page to talk (when the backend reports "vo":1). The
+// microphone streams 16 kHz PCM as "PAUD" packets and an empty "PEND" packet on
+// release; the backend recognises a fixed command list offline and replies with
+// "ci" (command id), "cmd" and "vt" (label shown as a toast). Audio is not stored.
+//
 // The timer page (second) runs a Pomodoro cycle on the robot: tap to start or
 // pause, hold to reset; durations come from the backend ("pf", "ps", "pl" in
 // seconds, "pn" focus sessions before a long break). The video page, loops include/video_user.h (JPEG frames converted from
@@ -61,6 +66,11 @@ enum class Phase { Focus, ShortBreak, LongBreak };
 constexpr uint8_t TIMER_CHANNEL = 2;
 constexpr uint32_t LONG_PRESS_MS = 800;
 constexpr uint16_t DARK_GREY = 0x39E7;
+constexpr uint32_t HOLD_TO_TALK_MS = 400;
+constexpr uint32_t MAX_LISTEN_MS = 8000;
+constexpr uint32_t REPLY_TIMEOUT_MS = 4000;
+constexpr uint32_t TOAST_MS = 2500;
+constexpr size_t AUDIO_CHUNK = 1600;  // Samples: 100 ms at 16 kHz.
 constexpr uint32_t BUILTIN_VIDEO_FRAME_MS = 50;  // 20 fps for the drawn animation.
 constexpr uint8_t SPEECH_CHANNEL = 0;
 constexpr uint8_t MUSIC_CHANNEL = 1;
@@ -122,6 +132,28 @@ uint32_t phaseEndsAt = 0;
 uint32_t remainingMs = 1500000;
 long focusDone = 0;          // Focus sessions completed in the current cycle.
 long shownTimerSecond = -1;
+
+SemaphoreHandle_t serialLock = nullptr;  // Camera task and loop both write packets.
+bool voiceAvailable = false;
+volatile bool listening = false;
+uint32_t utterance = 0;
+uint32_t listenStartedAt = 0;
+bool awaitingReply = false;
+uint32_t replyDeadline = 0;
+long lastCommandId = -1;
+char pendingCommand[16] = "";
+char toastText[24] = "";
+uint32_t toastUntil = 0;
+int16_t audioBuffer[2][AUDIO_CHUNK];
+int audioCurrent = 0;
+void stopListening(bool send);
+void startListening();
+
+void showToast(const char* text) {
+  snprintf(toastText, sizeof(toastText), "%s", text);
+  toastUntil = millis() + TOAST_MS;
+  dirty = true;
+}
 
 bool videoPlaying = false;
 uint32_t videoStartedAt = 0;
@@ -237,6 +269,7 @@ void updateMusic() {
 void speak(long stage) {
   const uint8_t* clip = stage == 2 ? REMINDER_CLIP_2 : REMINDER_CLIP_1;
   const size_t size = stage == 2 ? sizeof(REMINDER_CLIP_2) : sizeof(REMINDER_CLIP_1);
+  if (listening) stopListening(false);  // A reminder needs the speaker back.
   stopMusic();  // A reminder always takes over the speaker.
   M5.Speaker.stop();
   if (!M5.Speaker.playWav(clip, size, 1, SPEECH_CHANNEL, true)) {
@@ -286,6 +319,21 @@ void handleLine(const char* text) {
     if (untouched) remainingMs = timerFocusS * 1000;  // A running cycle keeps its lengths.
     dirty = true;
   }
+  long voice = 0;
+  if (readLong(text, "vo", voice)) voiceAvailable = voice == 1;
+  long commandId = 0;
+  char command[sizeof(pendingCommand)];
+  char label[sizeof(toastText)];
+  if (readLong(text, "ci", commandId) && readString(text, "cmd", command, sizeof(command)) &&
+      commandId != lastCommandId) {
+    // Like reminders, the first line after linking only records the id.
+    if (linked && lastCommandId >= 0) {
+      strcpy(pendingCommand, command);
+      if (readString(text, "vt", label, sizeof(label))) showToast(label);
+      awaitingReply = false;
+    }
+    lastCommandId = commandId;
+  }
   long temp = 0, high = 0, low = 0;
   char cond[sizeof(weatherCondition)];
   if (readLong(text, "wt", temp) && readLong(text, "wh", high) && readLong(text, "wl", low) &&
@@ -323,7 +371,9 @@ void handleLine(const char* text) {
   face = next;
   if (!bootReported) {
     // One diagnostic text line per boot; the backend logs it and frame parsing skips it.
+    xSemaphoreTake(serialLock, portMAX_DELAY);
     Serial.printf("pomo-robot boot reset_reason=%d camera=%d\n", int(esp_reset_reason()), int(cameraReady));
+    xSemaphoreGive(serialLock);
     bootReported = true;
   }
 }
@@ -501,6 +551,7 @@ void pollTouch() {
   static bool down = false;
   static int startX = 0, startY = 0, lastX = 0, lastY = 0;
   static uint32_t downAt = 0;
+  static bool holdHandled = false;
   const uint32_t now = millis();
   if (now - lastPoll < TOUCH_POLL_MS) return;
   lastPoll = now;
@@ -515,10 +566,20 @@ void pollTouch() {
     lastX = x;
     lastY = y;
     pageChangedAt = now;  // Touching counts as activity on the current page.
+    if (page == Page::Face && !listening && !holdHandled && now - downAt >= HOLD_TO_TALK_MS &&
+        abs(lastX - startX) <= TAP_MAX_MOVE && abs(lastY - startY) <= TAP_MAX_MOVE) {
+      holdHandled = true;  // Hold on the face: talk until released.
+      startListening();
+    }
     return;
   }
   if (!down) return;
   down = false;
+  if (holdHandled) {
+    holdHandled = false;
+    stopListening(true);
+    return;
+  }
   const int dx = lastX - startX;
   const int dy = lastY - startY;
   if (abs(dx) <= TAP_MAX_MOVE && abs(dy) <= TAP_MAX_MOVE) {
@@ -550,21 +611,115 @@ void pollTouch() {
 
 // Write a whole frame or report failure. A short write (host stopped reading)
 // leaves a partial frame, which the backend discards when it resynchronises.
-bool sendFrame(const uint8_t* jpeg, size_t length, uint32_t sequence) {
-  uint8_t header[12] = {'P', 'J', 'P', 'G'};
+bool sendPacket(const char* magic, const uint8_t* data, size_t length, uint32_t sequence) {
+  uint8_t header[12];
+  memcpy(header, magic, 4);
   const uint32_t size = length;
   memcpy(header + 4, &size, 4);
   memcpy(header + 8, &sequence, 4);
   if (!Serial) return false;  // Host port not open.
-  return Serial.write(header, sizeof(header)) == sizeof(header) &&
-         Serial.write(jpeg, length) == length;
+  xSemaphoreTake(serialLock, portMAX_DELAY);  // Keep packets from interleaving.
+  const bool ok = Serial.write(header, sizeof(header)) == sizeof(header) &&
+                  (length == 0 || Serial.write(data, length) == length);
+  xSemaphoreGive(serialLock);
+  return ok;
+}
+
+bool sendFrame(const uint8_t* jpeg, size_t length, uint32_t sequence) {
+  return sendPacket("PJPG", jpeg, length, sequence);
+}
+
+// Hold-to-talk. The CoreS3 microphone and speaker share the I2S bus, so the
+// speaker is ended while listening and restarted afterwards.
+void startListening() {
+  if (!voiceAvailable || !linked) {
+    showToast("Voice off");
+    return;
+  }
+  stopMusic();
+  stopVideo();
+  M5.Speaker.stop();
+  M5.Speaker.end();
+  if (!M5.Mic.begin()) {
+    M5.Speaker.begin();
+    showToast("Mic error");
+    return;
+  }
+  listening = true;
+  ++utterance;
+  listenStartedAt = millis();
+  audioCurrent = 0;
+  M5.Mic.record(audioBuffer[0], AUDIO_CHUNK, 16000);
+  M5.Mic.record(audioBuffer[1], AUDIO_CHUNK, 16000);
+  showPage(Page::Face);
+  dirty = true;
+}
+
+// Send each finished 100 ms buffer and queue it again (double buffering).
+void pumpAudio() {
+  if (!listening) return;
+  while (M5.Mic.isRecording() < 2) {
+    sendPacket("PAUD", reinterpret_cast<const uint8_t*>(audioBuffer[audioCurrent]),
+               sizeof(audioBuffer[audioCurrent]), utterance);
+    M5.Mic.record(audioBuffer[audioCurrent], AUDIO_CHUNK, 16000);
+    audioCurrent ^= 1;
+  }
+  if (millis() - listenStartedAt > MAX_LISTEN_MS) stopListening(true);
+}
+
+void stopListening(bool send) {
+  if (!listening) return;
+  if (send) pumpAudio();
+  listening = false;
+  M5.Mic.end();
+  M5.Speaker.begin();
+  if (send) {
+    sendPacket("PEND", nullptr, 0, utterance);
+    awaitingReply = true;
+    replyDeadline = millis() + REPLY_TIMEOUT_MS;
+  }
+  dirty = true;
+}
+
+// Run a voice command from the backend (set in handleLine, run from loop).
+void runPendingCommand() {
+  if (!pendingCommand[0]) return;
+  const String command = pendingCommand;
+  pendingCommand[0] = '\0';
+  if (command == "timer_start") {
+    showPage(Page::Timer);
+    if (!timerRunning) startTimer();
+  } else if (command == "timer_pause") {
+    showPage(Page::Timer);
+    if (timerRunning) pauseTimer();
+  } else if (command == "timer_reset") {
+    showPage(Page::Timer);
+    resetTimer();
+  } else if (command == "show_timer") {
+    showPage(Page::Timer);
+  } else if (command == "show_weather") {
+    showPage(Page::Weather);
+  } else if (command == "show_clock") {
+    showPage(Page::Clock);
+  } else if (command == "show_face") {
+    showPage(Page::Face);
+  } else if (command == "next_page") {
+    showPage(Page((int(page) + 1) % PAGE_COUNT));
+  } else if (command == "music_play") {
+    showPage(Page::Music);
+    if (!musicPlaying) startMusic();
+  } else if (command == "music_stop") {
+    stopMusic();
+    stopVideo();
+  }
+  dirty = true;
 }
 
 void cameraTask(void*) {
   uint32_t sequence = 0;
   for (;;) {
     const uint32_t started = millis();
-    if (cameraWanted) {
+    if (cameraWanted && !listening) {  // Pause frames while the microphone streams.
       camera_fb_t* frame = esp_camera_fb_get();
       if (frame != nullptr) {
         uint8_t* jpeg = nullptr;
@@ -609,11 +764,32 @@ void drawSmile(int cx, int cy, bool up) {
   }
 }
 
+void renderListening() {
+  const int cx = canvas.width() / 2;
+  canvas.fillCircle(cx - 60, 90, 22, WHITE);
+  canvas.fillCircle(cx + 60, 90, 22, WHITE);
+  canvas.fillCircle(cx - 60, 86, 8, BLACK);
+  canvas.fillCircle(cx + 60, 86, 8, BLACK);
+  canvas.fillEllipse(cx, 160, 10, 13, WHITE);
+  const int pulse = (millis() / 150) % 3;  // Sound waves beside the face.
+  for (int i = 0; i <= pulse; ++i) {
+    canvas.drawArc(cx + 105, 125, 14 + i * 10, 12 + i * 10, 300, 60, WHITE);
+    canvas.drawArc(cx - 105, 125, 14 + i * 10, 12 + i * 10, 120, 240, WHITE);
+  }
+  canvas.setTextDatum(middle_center);
+  canvas.setTextColor(GREY);
+  canvas.drawString("Listening...", cx, 206);
+}
+
 void renderFace() {
   const int cx = canvas.width() / 2;
   const int eyeY = 90;
   const int mouthY = 165;
   const uint32_t now = millis();
+  if (listening) {
+    renderListening();
+    return;
+  }
 
   switch (face) {
     case Face::Happy:
@@ -916,6 +1092,17 @@ void render() {
     canvas.drawString(text, cx, 8);
     canvas.setTextSize(2);
   }
+  if (awaitingReply || toastUntil) {  // Voice feedback above every page.
+    const char* text = awaitingReply ? "..." : toastText;
+    canvas.setTextSize(2);
+    const int w = max(60, int(canvas.textWidth(text)) + 24);
+    canvas.fillRoundRect(cx - w / 2, 26, w, 30, 15, BLACK);
+    canvas.drawRoundRect(cx - w / 2, 26, w, 30, 15, WHITE);
+    canvas.setTextColor(WHITE);
+    canvas.setTextDatum(middle_center);
+    canvas.drawString(text, cx, 42);
+    canvas.setTextColor(GREY);
+  }
   if (!linked) {
     canvas.setTextDatum(bottom_center);
     canvas.drawString("No link", cx, canvas.height() - 14);
@@ -943,6 +1130,11 @@ void setup() {
   canvas.setColorDepth(16);
   canvas.createSprite(M5.Display.width(), M5.Display.height());
   canvas.setTextSize(2);
+  serialLock = xSemaphoreCreateMutex();
+  auto micConfig = M5.Mic.config();
+  micConfig.sample_rate = 16000;
+  micConfig.stereo = false;
+  M5.Mic.config(micConfig);
   startCamera();
   startTouch();
   render();
@@ -953,6 +1145,8 @@ void loop() {
   if (linked && millis() - lastMessageAt > LINK_TIMEOUT_MS) {
     linked = false;
     cameraWanted = false;
+    stopListening(false);
+    awaitingReply = false;
     M5.Speaker.stop();
     musicPlaying = false;
     videoPlaying = false;
@@ -962,6 +1156,16 @@ void loop() {
     dirty = true;
   }
   pollTouch();
+  pumpAudio();
+  runPendingCommand();
+  if (awaitingReply && int32_t(millis() - replyDeadline) > 0) {
+    awaitingReply = false;
+    showToast("No reply");
+  }
+  if (toastUntil && int32_t(millis() - toastUntil) > 0) {
+    toastUntil = 0;
+    dirty = true;
+  }
   updateMusic();
   updateTimer();
   if (page == Page::Timer || (page == Page::Face && timerRunning)) {
@@ -986,7 +1190,7 @@ void loop() {
     dirty = true;  // Redraw when the minute changes.
   }
   // The crying face animates; other pages redraw only when they change.
-  const bool animating = page == Page::Face && face == Face::Sad;
+  const bool animating = page == Page::Face && (face == Face::Sad || listening);
   if (dirty || animating) {
     render();
     dirty = false;

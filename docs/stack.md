@@ -18,6 +18,15 @@ Conda environment format: https://docs.conda.io/projects/conda/en/stable/user-gu
 
 No Node runtime, database or external fonts are required.
 
+Robot voice commands use Vosk 0.3.44 with the small English model
+(`vosk-model-small-en-us-0.15`, about 40 MB, SHA-256 recorded in
+`scripts/setup_model.py`). It runs offline on the laptop, recognises a fixed
+command grammar in about 10 ms per utterance, and ships as pure wheels for macOS,
+Linux and Windows. Cloud speech services and the browser's Web Speech API were
+rejected because they send audio off the machine; Whisper was rejected as
+heavier and slower for a dozen fixed commands. On-device recognition (ESP-SR)
+would need the ESP-IDF framework instead of Arduino.
+
 Camera foundation uses `opencv-contrib-python==5.0.0.93` and `mediapipe==1.2.0`.
 Only one OpenCV distribution is installed; MediaPipe already depends on contrib.
 Pillow validates JPEG headers before OpenCV allocates the decoded image. NumPy,

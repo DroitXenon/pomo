@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAd
 from backend.config import BehaviourConfig, CameraConfig, PerceptionConfig
 from backend.observations import Observation, Presence
 from backend.policy import PolicyConfig, ReminderEngine
+from backend.voice import load_voice
 from backend.weather import weather_loop
 
 LOG = logging.getLogger("pomo")
@@ -578,6 +579,24 @@ class Runtime:
             else:
                 self.busy = False
 
+    async def voice_command(self, command, text=""):
+        """Run a recognised voice command and show its label on the robot."""
+        async with self.lock:
+            label = command.label
+            if command.name == "dismiss":
+                reminder = self.engine.snapshot()["reminder"]
+                if reminder["active"]:
+                    self.engine.dismiss(reminder["id"])
+                else:
+                    label = "No reminder"
+            elif command.name in ("mute", "unmute"):
+                self.engine.set_muted(command.name == "mute")
+            self.engine.record("voice_command", f"Voice: {label}" if text else "Voice: not understood")
+            if self.display_adapter is not None:
+                self.display_adapter.send_command(command.name if command.robot else "none", label)
+            self.revision += 1
+            await self._broadcast_locked()
+
     async def robot_frame(self, data):
         """Process one robot-camera JPEG; frames arriving while busy are dropped."""
         if self.input_source != "robot" or not self.camera_session or self.busy:
@@ -617,7 +636,7 @@ def create_app(
     camera_config: CameraConfig | None = None,
     perception_config: PerceptionConfig | None = None,
     behaviour_config: BehaviourConfig | None = None, processor_factory=None,
-    display_adapter=None, weather_config=None, timer_config=None,
+    display_adapter=None, weather_config=None, timer_config=None, voice_config=None,
 ) -> FastAPI:
     if not math.isfinite(tick_interval) or tick_interval <= 0:
         raise ValueError("tick_interval must be finite and positive")
@@ -646,6 +665,18 @@ def create_app(
             display_adapter.on_frame = on_frame
             if timer_config is not None:
                 display_adapter.set_timer(timer_config.serial_fields())
+            voice = None
+            if voice_config is not None and voice_config.enabled:
+                def on_command(command, text):
+                    # Voice worker thread: run the command on the event loop.
+                    asyncio.run_coroutine_threadsafe(runtime.voice_command(command, text), loop)
+
+                voice = await asyncio.to_thread(load_voice, voice_config.model_path, on_command)
+                if voice is not None:
+                    display_adapter.on_audio = voice.audio
+                    display_adapter.on_audio_end = voice.end
+                    LOG.info("Voice control ready: hold the robot's face to talk")
+            display_adapter.set_voice_available(voice is not None)
             display_adapter.start()
             async with runtime.lock:
                 runtime._publish_display(runtime.snapshot())
@@ -665,6 +696,8 @@ def create_app(
             try:
                 if display_adapter is not None:
                     await asyncio.to_thread(display_adapter.close)
+                    if voice is not None:
+                        voice.close()
             finally:
                 await runtime.close()
 

@@ -388,3 +388,10 @@ Fake-clock policy checks cover the 0.999/1.000-second boundary, subsequent remin
 
 - Added a timer page (second page, before weather) to `firmware/robot-adapter`. Tap to start or pause, hold to reset. Focus is followed automatically by a short or long break, and the next focus waits for a tap. A chime marks each change, respecting mute and never playing over a reminder. The face page shows a countdown while the timer runs. Durations come from the new `POMO_TIMER_*` settings, sent as `pf`/`ps`/`pl`/`pn` on each serial line. The WebSocket protocol and the reminder policy are unchanged.
 - `conda run --name pomo python -m pytest -q`: 320 passed, including tests for the timer fields on serial lines and for settings validation. `pio run` succeeded. Not yet tested on the device.
+
+## Robot voice commands — 27 November 2026
+
+- Added hold-to-talk voice commands. The robot streams microphone audio over USB (`PAUD`/`PEND` packets). `backend/voice.py` recognises it offline with Vosk 0.3.44 and the small English model against a fixed command grammar. The robot runs the reply (`ci`/`cmd`/`vt`) and shows it as a toast. Dependencies are pinned in `environment.yml`; the model is downloaded and checksummed by `scripts/setup_model.py` (SHA-256 `30f26242…942498`).
+- The model vocabulary contains every command word ("unmute" was missing and was replaced by "sound on"). Clips synthesised with macOS `say` (voices Samantha and Daniel, converted to 16 kHz mono) were all recognised correctly: "start timer", "what time is it", "play music", "dismiss", "show weather", "sound on", "be quiet" and "next page". "Open the fridge" was rejected. The model loads in about 1 s and recognition takes about 10 ms per command.
+- `conda run --name pomo python -m pytest -q`: 337 passed. New tests cover parsing, utterance capping and failures, the serial packet parser, command delivery and runtime actions (mute, dismiss, robot commands), using a fake recogniser and no audio. `pio run` succeeded.
+- Not yet tested on the device: the microphone working alongside the camera on the shared I2C bus, audio quality over USB, hold detection, and switching between speaker and microphone.

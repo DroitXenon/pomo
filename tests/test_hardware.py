@@ -164,6 +164,12 @@ class RecordingAdapter:
     def close(self):
         self.closed = True
 
+    def set_voice_available(self, available):
+        self.voice_available = available
+
+    def send_command(self, name, label):
+        self.commands = getattr(self, "commands", []) + [(name, label)]
+
 
 def test_snapshot_reports_robot_display_status():
     adapter = RecordingAdapter()

@@ -58,6 +58,13 @@ reminder), and the face page shows a small countdown while it runs. The
 backend sends the durations from `POMO_TIMER_*` as `pf`, `ps`, `pl` (seconds)
 and `pn` (sessions); without them the defaults above apply.
 
+Hold the face page for about half a second to give a voice command; let go to
+send it. The robot shows a listening face, streams 16 kHz microphone audio to
+the backend (which recognises it offline and never stores it) and then shows
+what it understood as a short message at the top, for example "Start timer" or
+"Sorry?". Music and chimes stop while listening because the microphone and
+speaker share the I2S bus; the speaker restarts afterwards.
+
 The last page is video. Tap to play or stop; it loops until stopped and stops
 when you swipe away, the user leaves or a reminder starts. By default it plays
 "Pomo Dance", an original animation drawn in code. To play your own GIF or

@@ -4,8 +4,11 @@ The backend remains the only owner of behaviour. Host to device: each
 published snapshot becomes one compact JSON line (display, reminder, sound and
 whether the robot camera should stream). Device to host: binary JPEG frames
 from the robot camera, framed as MAGIC + uint32 length + uint32 sequence
-(little-endian) + JPEG bytes. A dedicated thread does all serial I/O, so a slow
-or missing device never blocks the event loop.
+(little-endian) + JPEG bytes. While the face is held for voice control, the
+device also sends 16 kHz PCM chunks as AUDIO_MAGIC packets (the sequence field is
+the utterance number) and an empty END_MAGIC packet when it is released. A
+dedicated thread does all serial I/O, so a slow or missing device never blocks
+the event loop.
 """
 
 import json
@@ -18,6 +21,9 @@ import time
 LOG = logging.getLogger("pomo.hardware")
 MESSAGE_VERSION = 1
 FRAME_MAGIC = b"PJPG"
+AUDIO_MAGIC = b"PAUD"
+END_MAGIC = b"PEND"
+MAX_AUDIO_CHUNK = 16384
 FRAME_HEADER = struct.Struct("<4sII")
 
 
@@ -43,7 +49,7 @@ def local_epoch():
 
 
 class FrameParser:
-    """Extract framed JPEGs from the device byte stream, resynchronising on MAGIC."""
+    """Extract framed packets from the device byte stream, resynchronising on MAGIC."""
 
     def __init__(self, max_bytes):
         self.max_bytes = max_bytes
@@ -52,27 +58,39 @@ class FrameParser:
     def reset(self):
         self.buffer.clear()
 
-    def feed(self, data):
+    def _valid(self, magic, length):
+        if magic == FRAME_MAGIC:
+            return 0 < length <= self.max_bytes
+        if magic == AUDIO_MAGIC:
+            return 0 < length <= MAX_AUDIO_CHUNK and length % 2 == 0
+        return length == 0  # END_MAGIC
+
+    def feed_packets(self, data):
+        """Return (magic, sequence, payload) for every complete packet."""
         self.buffer.extend(data)
-        frames = []
+        packets = []
         while True:
-            start = self.buffer.find(FRAME_MAGIC)
-            if start < 0:
+            starts = [i for i in (self.buffer.find(m) for m in (FRAME_MAGIC, AUDIO_MAGIC, END_MAGIC)) if i >= 0]
+            if not starts:
                 # Keep a possible partial MAGIC at the end; drop other noise.
                 del self.buffer[:max(0, len(self.buffer) - (len(FRAME_MAGIC) - 1))]
-                return frames
-            del self.buffer[:start]
+                return packets
+            del self.buffer[:min(starts)]
             if len(self.buffer) < FRAME_HEADER.size:
-                return frames
-            _, length, _sequence = FRAME_HEADER.unpack_from(self.buffer)
-            if not 0 < length <= self.max_bytes:
+                return packets
+            magic, length, sequence = FRAME_HEADER.unpack_from(self.buffer)
+            if not self._valid(magic, length):
                 del self.buffer[:len(FRAME_MAGIC)]
                 continue
             end = FRAME_HEADER.size + length
             if len(self.buffer) < end:
-                return frames
-            frames.append(bytes(self.buffer[FRAME_HEADER.size:end]))
+                return packets
+            packets.append((magic, sequence, bytes(self.buffer[FRAME_HEADER.size:end])))
             del self.buffer[:end]
+
+    def feed(self, data):
+        """Return only the camera JPEGs (other packets are consumed and dropped)."""
+        return [payload for magic, _, payload in self.feed_packets(data) if magic == FRAME_MAGIC]
 
 
 class SerialDisplay:
@@ -100,8 +118,13 @@ class SerialDisplay:
         self._local_time = local_time or local_epoch
         self._weather = {}
         self._timer = {}
+        self._voice = {}
+        self._command = {}
+        self._command_id = 0
         self.parser = FrameParser(max_frame_bytes)
         self.on_frame = None  # Called on the serial thread with each JPEG.
+        self.on_audio = None  # Called on the serial thread with (utterance, pcm).
+        self.on_audio_end = None  # Called on the serial thread with the utterance number.
         self.frames_received = 0
 
     def set_weather(self, fields):
@@ -112,10 +135,37 @@ class SerialDisplay:
         """Pomodoro durations for the robot's timer page (seconds and session count)."""
         self._timer = dict(fields)
 
+    def set_voice_available(self, available):
+        """Tell the robot whether hold-to-talk can be used ("vo")."""
+        self._voice = {"vo": 1 if available else 0}
+        self._kick()
+
+    def send_command(self, name, label):
+        """Ask the robot to run a voice command once and show its label.
+
+        The command repeats on later lines with the same "ci" so a lost line is
+        recovered; the robot runs each new "ci" once.
+        """
+        self._command_id += 1
+        self._command = {"ci": self._command_id, "cmd": name, "vt": label[:20]}
+        self._kick()
+
+    def _kick(self):
+        """Write soon instead of waiting for the next heartbeat."""
+        message = self._latest or self._last_sent
+        if message is None:
+            return
+        try:
+            self._pending.put_nowait(message)
+        except queue.Full:
+            pass
+
     def _line(self, message):
-        # Local wall time, weather and timer settings ride on every line,
-        # including heartbeats, without affecting publish() de-duplication.
-        return {**message, "time": int(self._local_time()), **self._weather, **self._timer}
+        # Local wall time, weather, timer settings, voice state and the latest
+        # voice command ride on every line, including heartbeats, without
+        # affecting publish() de-duplication.
+        return {**message, "time": int(self._local_time()), **self._weather, **self._timer,
+                **self._voice, **self._command}
 
     def publish(self, snapshot):
         """Queue the newest message without blocking; older pending ones are replaced."""
@@ -169,15 +219,22 @@ class SerialDisplay:
             # Best-effort: the firmware sends one plain-text status line per boot.
             line = data[data.index(b"pomo-robot "):].split(b"\n", 1)[0][:120]
             LOG.info("Robot: %s", line.decode("ascii", "replace"))
-        frames = self.parser.feed(data) if data else []
-        for frame in frames:
-            self.frames_received += 1
-            if self.on_frame is not None:
+        frames = 0
+        for magic, sequence, payload in (self.parser.feed_packets(data) if data else []):
+            if magic == FRAME_MAGIC:
+                frames += 1
+                self.frames_received += 1
+                handler, args = self.on_frame, (payload,)
+            elif magic == AUDIO_MAGIC:
+                handler, args = self.on_audio, (sequence, payload)
+            else:
+                handler, args = self.on_audio_end, (sequence,)
+            if handler is not None:
                 try:
-                    self.on_frame(frame)
+                    handler(*args)
                 except Exception:
-                    LOG.exception("Robot camera frame handler failed")
-        return len(frames)
+                    LOG.exception("Robot packet handler failed")
+        return frames
 
     def deliver(self, message=None):
         """Write a new message, or repeat the last one as a heartbeat when due."""

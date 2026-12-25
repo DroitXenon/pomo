@@ -120,6 +120,22 @@ class TimerConfig(FiniteConfig):
                 "pl": round(self.long_break_minutes * 60), "pn": self.sessions}
 
 
+class VoiceConfig(FiniteConfig):
+    """Hold-to-talk voice commands from the robot microphone, recognised offline."""
+    enabled: bool = True
+    model_path: Path = ROOT / 'models/vosk-model-small-en-us-0.15'
+
+    @classmethod
+    def from_env(cls, environ=None):
+        environ = os.environ if environ is None else environ
+        values = {}
+        if 'POMO_VOICE_ENABLED' in environ:
+            values['enabled'] = _boolean(environ, 'POMO_VOICE_ENABLED', 'true')
+        if environ.get('POMO_VOICE_MODEL_PATH', '').strip():
+            values['model_path'] = environ['POMO_VOICE_MODEL_PATH'].strip()
+        return cls(**values)
+
+
 def _boolean(environ, name, default):
     value = environ.get(name, default).strip().lower()
     if value not in {"true", "false"}:
@@ -148,6 +164,7 @@ class Settings:
     serial_baudrate: int = 115200
     weather: WeatherConfig = field(default_factory=lambda: WeatherConfig())
     timer: TimerConfig = field(default_factory=lambda: TimerConfig())
+    voice: VoiceConfig = field(default_factory=lambda: VoiceConfig())
 
     @classmethod
     def from_env(cls, environ=None):
@@ -176,6 +193,7 @@ class Settings:
             behaviour=BehaviourConfig.from_env(environ),
             weather=WeatherConfig.from_env(environ),
             timer=TimerConfig.from_env(environ),
+            voice=VoiceConfig.from_env(environ),
             dev_controls=_boolean(environ, "POMO_DEV_CONTROLS", "true"),
             sound_enabled=_boolean(environ, "POMO_SOUND_ENABLED", "true"),
             policy=PolicyConfig(
