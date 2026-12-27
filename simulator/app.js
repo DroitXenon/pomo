@@ -215,6 +215,7 @@ const eventGroups = {
   state: new Set(["state_changed", "observation_changed", "display_preview", "monitoring_changed",
     "power_changed", "sound_changed"]),
   input: new Set(["camera_started", "camera_unavailable", "input_source_changed", "observations_invalidated",
+    "voice_command",
     "client_connected", "client_disconnected", "command_rejected"])
 };
 

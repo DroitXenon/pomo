@@ -397,15 +397,20 @@ When `POMO_SERIAL_PORT` names a device (for example `/dev/cu.usbmodem1101` on ma
 - `time`: the laptop's local wall time as whole seconds since 1970 (UTC epoch shifted by the local offset), added to every line including heartbeats. The robot's clock page counts on from the latest value.
 - `wt`, `wh`, `wl`, `wc`, `wp` (optional): current temperature, today's high and low (whole °C), condition (`clear`, `partly`, `cloudy`, `fog`, `rain`, `snow` or `storm`) and place label, for the weather page. They are present once the backend has fetched weather from Open-Meteo and are repeated on every line. `time` and weather do not trigger extra writes; they ride on state changes and the 2-second heartbeat.
 
+- `pf`, `ps`, `pl`, `pn`: Pomodoro focus, short-break and long-break lengths in seconds, and focus sessions before a long break, from `POMO_TIMER_*`. They are sent on every line and only change the robot's timer page.
+
+- `vo`: 1 when the backend can recognise voice commands, otherwise 0. The robot only listens when it is 1.
+- `ci`, `cmd`, `vt` (optional): the latest voice command id, robot command (`timer_start`, `timer_pause`, `timer_reset`, `show_timer`, `show_weather`, `show_clock`, `show_face`, `next_page`, `music_play`, `music_stop`, or `none` for feedback only) and a label of at most 20 characters to show. They repeat on later lines; the robot runs each new `ci` once and, like reminders, ignores the id on the first line after linking.
+
 Example with the optional fields:
 
 ```json
 {"v":1,"display":"happy","reminder":0,"stage":0,"sound":true,"standby":false,"camera":true,"time":1795776000,"wt":4,"wh":4,"wl":2,"wc":"cloudy","wp":"London"}
 ```
 
-The robot screen has three pages, changed by swiping left or right: face, weather and clock, with page dots at the bottom. It returns to the face page when `display` becomes `surprised` or `sad`, when a new non-zero `reminder` arrives, when the link times out, and after 30 seconds on another page. Pages are local to the device; the backend state and snapshots are unaffected.
+The robot screen has six pages, changed by swiping left or right: face, timer, weather, clock, music and video, with page dots at the bottom. It returns to the face page when `display` becomes `surprised` or `sad`, when a new non-zero `reminder` arrives, when the link times out, and after 30 seconds on another page. Pages are local to the device; the backend state and snapshots are unaffected.
 
-Device to backend: binary camera frames, each `PJPG` + uint32 length + uint32 sequence (both little-endian) + a JPEG. The firmware sends 320x240 JPEGs at up to 5 frames per second. The backend resynchronises on `PJPG`, discards frames over `POMO_CAMERA_MAX_BYTES`, and drops frames that arrive while the previous one is still being processed. After each boot the device also sends one text line, `pomo-robot boot reset_reason=<n> camera=<0|1>`, which the backend logs. Frames are never stored or shown on the robot.
+Device to backend: binary packets, each a 4-byte magic + uint32 length + uint32 sequence (both little-endian) + payload. `PJPG` carries a camera JPEG. While the face is held for voice control, `PAUD` carries 16-bit little-endian mono PCM at 16 kHz (at most 16,384 bytes, even length; the sequence is the utterance number) and an empty `PEND` (length 0) ends the utterance. The backend keeps at most 8 s per utterance in memory, recognises it offline, records a `voice_command` event and discards the audio. The firmware sends 320x240 JPEGs at up to 5 frames per second. The backend resynchronises on `PJPG`, discards frames over `POMO_CAMERA_MAX_BYTES`, and drops frames that arrive while the previous one is still being processed. After each boot the device also sends one text line, `pomo-robot boot reset_reason=<n> camera=<0|1>`, which the backend logs. Frames are never stored or shown on the robot.
 
 A message is queued whenever a published snapshot changes these fields; only the newest pending message is kept. A dedicated thread writes it, so the event loop never blocks on the port, and repeats the last message every 2 seconds as a heartbeat. A missing or unplugged device is logged once as unavailable and reopened every 2 seconds; it never stops the server. The firmware in `firmware/robot-adapter` shows the bored face with "No link" when no line arrives for 6 seconds. The device sends no commands; dismissal and controls remain in the simulator.
 

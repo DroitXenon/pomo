@@ -232,7 +232,7 @@ The engine keeps the last 100 events in memory (and the page keeps up to 2,000 p
 | --- | --- |
 | Study | `departure_detected`, `reminder_triggered`, `reminder_dismissed`, `reminder_cleared`, `user_returned`, `absence_interrupted`, `standby_entered` |
 | State | `state_changed`, `observation_changed`, `display_preview`, `monitoring_changed`, `power_changed`, `sound_changed` |
-| Input and connection | `input_source_changed`, `camera_started`, `camera_unavailable`, `observations_invalidated`, `client_connected`, `client_disconnected`, `command_rejected` |
+| Input and connection | `input_source_changed`, `camera_started`, `camera_unavailable`, `observations_invalidated`, `voice_command`, `client_connected`, `client_disconnected`, `command_rejected` |
 
 ## Robot hardware
 
@@ -264,11 +264,27 @@ Every line also carries `time` (the laptop's local time) and, once fetched, weat
 
 ### Robot pages
 
-Swipe left or right on the robot screen to move between the **face**, **weather** (temperature, condition icon, high/low, place), **clock** (time and date) and **music** pages; dots at the bottom show the current page. The robot always goes back to the face when the user leaves, a reminder starts or the link drops, and after 30 s on another page unless music is playing.
+Swipe left or right on the robot screen to move between the **face**, **timer**, **weather** (temperature, condition icon, high/low, place), **clock** (time and date), **music** and **video** pages; dots at the bottom show the current page. The robot always goes back to the face when the user leaves, a reminder starts or the link drops, and after 30 s on another page unless music is playing.
 
-The fifth page, **video**, loops an original animation by default, or a GIF/video converted with `tools/make_video.py clip.gif` (optionally `--audio` for its soundtrack) into the gitignored `include/video_user.h`. Tap to play or stop; it stops when you swipe away, leave the desk or a reminder starts.
+The **timer** page runs a Pomodoro cycle on the robot: tap to start or pause, hold for about a second to reset. A ring empties as time runs out and dots count completed focus sessions. Each phase ends with a short chime (respecting mute, never over a reminder); breaks start automatically and the next focus waits for a tap. After the configured number of sessions the break is long. While it runs, the face page shows a small countdown. Durations come from `POMO_TIMER_*`. The timer is local to the robot and does not change the reminder policy.
+
+The **video** page loops an original animation by default, or a GIF/video converted with `tools/make_video.py clip.gif` (optionally `--audio` for its soundtrack) into the gitignored `include/video_user.h`. Tap to play or stop; it stops when you swipe away, leave the desk or a reminder starts.
 
 Tap the music page to play or stop. It plays an original tune by default, or your own audio after `tools/make_music.py song.mp3 --title "..."` and a firmware upload. The generated `include/music_user.h` is gitignored, so audio never enters the repository. Music respects mute and stops when a reminder is spoken. Because the camera owns the internal I2C bus, the firmware reads the FT6336 touch controller through the camera's I2C driver instead of `M5.Touch`; without a working camera it falls back to M5Unified touch.
+
+### Voice commands
+
+Hold the robot's face for about half a second: it shows a listening face and streams the microphone (16 kHz PCM, `PAUD` packets) over USB until you let go (an empty `PEND` packet), for at most 8 s. `backend/voice.py` recognises the utterance offline with Vosk against a fixed grammar, discards the audio, and replies with a command and a short label the robot shows as a toast; anything else shows "Sorry?". Audio is never logged or stored, and camera frames pause while listening.
+
+| Say | Effect |
+| --- | --- |
+| "start timer", "pause timer", "reset timer", "show timer" | Pomodoro timer page actions |
+| "show weather", "what time is it", "show clock", "show face", "go home", "next page" | Switch page |
+| "play music", "stop music", "stop" | Music page |
+| "dismiss", "I'm back" | Dismiss the active reminder (backend) |
+| "mute", "be quiet", "sound off" / "sound on" | Shared sound preference (backend) |
+
+Each command is recorded as a `voice_command` event. `scripts/setup_model.py` downloads and checksums the model; without it the backend logs "Voice control off" and the robot answers a hold with "Voice off". The microphone and speaker share the CoreS3's I2S bus, so music, video sound and chimes stop while listening, and a reminder interrupts listening.
 
 ### Firmware build notes
 
@@ -324,6 +340,11 @@ Settings come from `.env` in the repository root, overridden by process environm
 | `POMO_WEATHER_LATITUDE` / `LONGITUDE` | `51.4988` / `-0.1749` | Location (London); the only data sent to Open-Meteo |
 | `POMO_WEATHER_PLACE` | `London` | Label on the robot, 1 to 15 plain ASCII characters |
 | `POMO_WEATHER_REFRESH_SECONDS` | `900` | Weather refresh interval, at least 300 |
+| `POMO_TIMER_FOCUS_MINUTES` | `25` | Robot Pomodoro focus length (0.1 to 180; decimals allowed) |
+| `POMO_TIMER_SHORT_BREAK_MINUTES` / `LONG_BREAK_MINUTES` | `5` / `15` | Break lengths |
+| `POMO_TIMER_SESSIONS` | `4` | Focus sessions before a long break (1 to 12) |
+| `POMO_VOICE_ENABLED` | `true` | Hold-to-talk voice commands on the robot (needs the Vosk model) |
+| `POMO_VOICE_MODEL_PATH` | `models/vosk-model-small-en-us-0.15` | Vosk model directory override |
 
 ### Camera transport
 
@@ -410,6 +431,7 @@ backend/
   observations.py     Camera observation models
   hardware.py         SerialDisplay and FrameParser for the CoreS3
   weather.py          Open-Meteo weather for the robot's weather page
+  voice.py            Offline hold-to-talk voice commands (Vosk)
   behaviour.py        Legacy policy kept for historical tests
 simulator/            index.html, app.js (rendering, log, controls), camera.js (capture, uploads), style.css
 firmware/
@@ -452,4 +474,4 @@ Specifications: [Reminders](https://app.notion.com/p/40a66acb0c0380f5bacfc18ac6f
 
 ### Deferred
 
-Pomodoro and session controls, voice recognition, physical buttons for dismissal, richer expressions and health reminders.
+Physical buttons for dismissal, richer expressions and health reminders.
